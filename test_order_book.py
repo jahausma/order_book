@@ -28,7 +28,7 @@ class OrderBookTestCase(unittest.TestCase):
     def level(self, side, price):
         """Live orders resting at a price level as a list of (id, qty) tuples."""
         dq = self.ob.book[side]["deques"].get(price, ())
-        return [tuple(o) for o in dq if o[1] > 0]
+        return [(o.order_id, o.qty) for o in dq if o.qty > 0]
 
     def prices(self, side):
         """Prices that have at least one live order."""
@@ -43,8 +43,8 @@ class OrderBookTestCase(unittest.TestCase):
         return min(live) if live else None
 
     def lookup(self):
-        """The cancel lookup: order id -> [side, price]."""
-        return self.ob.book["LOOKUP"]
+        """The lookup as plain data: order id -> [side, price]."""
+        return {oid: [o.side, o.price] for oid, o in self.ob.book["LOOKUP"].items()}
 
     def trade_lines(self):
         """Lines of the form "TRADE resting_id incoming_id price qty"."""
@@ -78,16 +78,20 @@ class OrderBookTestCase(unittest.TestCase):
                              f"{side} heap and deques are out of sync")
             for price, dq in deques.items():
                 self.assertTrue(dq, f"{side} level {price} is empty but not removed")
-                for oid, qty in dq:
-                    self.assertGreaterEqual(qty, 0)  # 0 = cancelled, awaiting cleanup
-                    if qty > 0:
-                        self.assertEqual(self.lookup().get(oid), [side, price],
-                                         f"live order {oid} missing from cancel lookup")
-        # every lookup entry must point at an order that is still in the book
-        for oid, (side, price) in self.lookup().items():
-            dq = self.ob.book[side]["deques"].get(price, ())
-            self.assertIn(oid, [o[0] for o in dq],
-                          f"lookup entry {oid} points at {side} {price}, but it isn't there")
+                for o in dq:
+                    self.assertEqual((o.side, o.price), (side, price),
+                                     f"order {o.order_id} is in the wrong level")
+                    self.assertGreaterEqual(o.qty, 0)  # 0 = cancelled, awaiting cleanup
+                    if o.qty > 0:
+                        self.assertIs(self.ob.book["LOOKUP"].get(o.order_id), o,
+                                      f"live order {o.order_id} missing from lookup")
+        # every lookup entry must be the same object that sits in the book, still live
+        for oid, o in self.ob.book["LOOKUP"].items():
+            self.assertEqual(o.order_id, oid)
+            self.assertGreater(o.qty, 0, f"lookup entry {oid} has qty 0")
+            dq = self.ob.book[o.side]["deques"].get(o.price, ())
+            self.assertTrue(any(x is o for x in dq),
+                            f"lookup entry {oid} points at {o.side} {o.price}, but it isn't there")
         bid, ask = self.best_bid(), self.best_ask()
         if bid is not None and ask is not None:
             self.assertLess(bid, ask, "book is crossed")
