@@ -21,24 +21,51 @@ class OrderBookTestCase(unittest.TestCase):
         self.check_invariants()
 
     # ---- views into the book -------------------------------------------------
+    # Cancelled orders stay in their deque with qty 0 until a matching order
+    # reaches them (lazy deletion). These helpers show the *live* book, i.e.
+    # what a trader would see, so they skip qty-0 entries.
+
     def level(self, side, price):
-        """Orders resting at a price level as a list of (id, qty) tuples."""
-        dq = self.ob.book[side]["deques"].get(price)
-        return [tuple(o) for o in dq] if dq is not None else []
-
-    def best_bid(self):
-        heap = self.ob.book["BUY"]["heap"]
-        return -heap[0] if heap else None
-
-    def best_ask(self):
-        heap = self.ob.book["SELL"]["heap"]
-        return heap[0] if heap else None
+        """Live orders resting at a price level as a list of (id, qty) tuples."""
+        dq = self.ob.book[side]["deques"].get(price, ())
+        return [tuple(o) for o in dq if o[1] > 0]
 
     def prices(self, side):
-        return set(self.ob.book[side]["deques"])
+        """Prices that have at least one live order."""
+        return {p for p in self.ob.book[side]["deques"] if self.level(side, p)}
+
+    def best_bid(self):
+        live = self.prices("BUY")
+        return max(live) if live else None
+
+    def best_ask(self):
+        live = self.prices("SELL")
+        return min(live) if live else None
+
+    def lookup(self):
+        """The cancel lookup: order id -> [side, price]."""
+        return self.ob.book["LOOKUP"]
 
     def trade_lines(self):
-        return [l for l in self.out.splitlines() if "at price" in l]
+        """Lines of the form "TRADE resting_id incoming_id price qty"."""
+        return [l for l in self.out.splitlines() if l.startswith("TRADE ")]
+
+    def printed_book(self):
+        """The lines of the last PRINT, from "ASKS" to the end of the output."""
+        lines = self.out.splitlines()
+        start = len(lines) - 1 - lines[::-1].index("ASKS")
+        return lines[start:]
+
+    def trades(self):
+        """Every trade as (resting_id, incoming_id, price, qty)."""
+        out = []
+        for l in self.trade_lines():
+            _, resting, incoming, price, qty = l.split()
+            out.append((resting, incoming, int(price), int(qty)))
+        return out
+
+    def trade_prices(self):
+        return [l.split()[3] for l in self.trade_lines()]
 
     # ---- structural invariants, checked after every call -----------------
     def check_invariants(self):
@@ -51,8 +78,16 @@ class OrderBookTestCase(unittest.TestCase):
                              f"{side} heap and deques are out of sync")
             for price, dq in deques.items():
                 self.assertTrue(dq, f"{side} level {price} is empty but not removed")
-                for _oid, qty in dq:
-                    self.assertGreater(qty, 0)
+                for oid, qty in dq:
+                    self.assertGreaterEqual(qty, 0)  # 0 = cancelled, awaiting cleanup
+                    if qty > 0:
+                        self.assertEqual(self.lookup().get(oid), [side, price],
+                                         f"live order {oid} missing from cancel lookup")
+        # every lookup entry must point at an order that is still in the book
+        for oid, (side, price) in self.lookup().items():
+            dq = self.ob.book[side]["deques"].get(price, ())
+            self.assertIn(oid, [o[0] for o in dq],
+                          f"lookup entry {oid} points at {side} {price}, but it isn't there")
         bid, ask = self.best_bid(), self.best_ask()
         if bid is not None and ask is not None:
             self.assertLess(bid, ask, "book is crossed")
@@ -125,7 +160,7 @@ class TestIncomingBuyMatches(OrderBookTestCase):
     def test_trades_at_resting_price(self):
         self.run_orders("SELL s1 100 5", "BUY b1 105 5")
         [line] = self.trade_lines()
-        self.assertEqual(line.split()[-1], "100")
+        self.assertEqual(line.split()[3], "100")
 
     def test_fifo_within_price_level(self):
         self.run_orders("SELL s1 100 2", "SELL s2 100 3", "BUY b1 100 3")
@@ -137,7 +172,7 @@ class TestIncomingBuyMatches(OrderBookTestCase):
         self.assertEqual(self.prices("SELL"), {102})
         self.assertEqual(self.level("SELL", 102), [("s3", 4)])
         self.assertEqual(self.prices("BUY"), set())
-        self.assertEqual([l.split()[-1] for l in self.trade_lines()], ["100", "101", "102"])
+        self.assertEqual(self.trade_prices(), ["100", "101", "102"])
 
     def test_stops_at_limit_price(self):
         self.run_orders("SELL s1 100 2", "SELL s2 105 5", "BUY b1 102 10")
@@ -170,7 +205,7 @@ class TestIncomingSellMatches(OrderBookTestCase):
     def test_trades_at_resting_price(self):
         self.run_orders("BUY b1 105 5", "SELL s1 100 5")
         [line] = self.trade_lines()
-        self.assertEqual(line.split()[-1], "105")
+        self.assertEqual(line.split()[3], "105")
 
     def test_fifo_within_price_level(self):
         self.run_orders("BUY b1 100 2", "BUY b2 100 3", "SELL s1 100 3")
@@ -181,7 +216,7 @@ class TestIncomingSellMatches(OrderBookTestCase):
                         "SELL s1 99 6")
         self.assertEqual(self.prices("BUY"), {100})
         self.assertEqual(self.level("BUY", 100), [("b3", 4)])
-        self.assertEqual([l.split()[-1] for l in self.trade_lines()], ["102", "101", "100"])
+        self.assertEqual(self.trade_prices(), ["102", "101", "100"])
 
     def test_stops_at_limit_price(self):
         self.run_orders("BUY b1 105 2", "BUY b2 100 5", "SELL s1 103 10")
@@ -196,16 +231,26 @@ class TestIncomingSellMatches(OrderBookTestCase):
 
 class TestOtherCommands(OrderBookTestCase):
 
-    def test_print_command_prints_book(self):
-        self.run_orders("BUY b1 100 5", "PRINT")
-        self.assertIn("'b1'", self.out)
+    def test_print_empty_book(self):
+        self.run_orders("PRINT")
+        self.assertEqual(self.out.splitlines(), ["ASKS", "BIDS"])
 
-    def test_print_book_directly(self):
-        buf = io.StringIO()
-        with redirect_stdout(buf):
-            self.ob.printBook()
-        self.assertIn("BUY", buf.getvalue())
-        self.assertIn("SELL", buf.getvalue())
+    def test_print_ladder_high_to_low_with_level_totals(self):
+        self.run_orders("SELL s1 101 5", "SELL s2 103 2", "SELL s3 101 1",
+                        "BUY b1 99 4", "BUY b2 100 3", "BUY b3 99 6", "PRINT")
+        self.assertEqual(self.printed_book(), [
+            "ASKS",
+            "  103 x 2",
+            "  101 x 6",
+            "BIDS",
+            "  100 x 3",
+            "  99 x 10",
+        ])
+
+    def test_print_hides_cancelled_orders(self):
+        self.run_orders("BUY b1 100 5", "BUY b2 100 3", "BUY b3 99 2",
+                        "CANCEL b1", "CANCEL b3", "PRINT")
+        self.assertEqual(self.printed_book(), ["ASKS", "BIDS", "  100 x 3"])
 
     def test_unknown_command_reports_and_changes_nothing(self):
         self.run_orders("HOLD x1 100 5")
@@ -216,21 +261,575 @@ class TestOtherCommands(OrderBookTestCase):
         self.run_orders("buy b1 100 5")
         self.assertIn("does not match anything", self.out)
 
-    def test_cancel_does_not_crash(self):
-        self.run_orders("BUY b1 100 5", "CANCEL b1")
-
-    @unittest.skip("CANCEL is not implemented yet: remove this line once it is")
-    def test_cancel_removes_order(self):
-        self.run_orders("BUY b1 100 5", "BUY b2 100 3", "CANCEL b1")
-        self.assertEqual(self.level("BUY", 100), [("b2", 3)])
-        self.run_orders("CANCEL b2")
-        self.assertIsNone(self.best_bid())
-
     def test_malformed_orders_raise(self):
         with self.assertRaises(IndexError):
             self.run_orders("BUY b1 100")       # missing qty
         with self.assertRaises(ValueError):
             self.run_orders("BUY b1 abc 5")     # non-numeric price
+
+
+class TestCancel(OrderBookTestCase):
+
+    # ---- removing orders from the live book ----------------------------------
+    def test_cancel_only_buy(self):
+        self.run_orders("BUY b1 100 5", "CANCEL b1")
+        self.assertEqual(self.level("BUY", 100), [])
+        self.assertIsNone(self.best_bid())
+
+    def test_cancel_only_sell(self):
+        self.run_orders("SELL s1 100 5", "CANCEL s1")
+        self.assertEqual(self.level("SELL", 100), [])
+        self.assertIsNone(self.best_ask())
+
+    def test_cancel_front_of_queue_keeps_rest_in_order(self):
+        self.run_orders("BUY b1 100 5", "BUY b2 100 3", "BUY b3 100 7", "CANCEL b1")
+        self.assertEqual(self.level("BUY", 100), [("b2", 3), ("b3", 7)])
+
+    def test_cancel_middle_of_queue(self):
+        self.run_orders("BUY b1 100 5", "BUY b2 100 3", "BUY b3 100 7", "CANCEL b2")
+        self.assertEqual(self.level("BUY", 100), [("b1", 5), ("b3", 7)])
+
+    def test_cancel_back_of_queue(self):
+        self.run_orders("SELL s1 100 5", "SELL s2 100 3", "CANCEL s2")
+        self.assertEqual(self.level("SELL", 100), [("s1", 5)])
+
+    def test_cancel_best_level_exposes_next_level(self):
+        self.run_orders("BUY b1 101 5", "BUY b2 100 5", "CANCEL b1")
+        self.assertEqual(self.best_bid(), 100)
+
+    def test_cancel_leaves_other_levels_and_side_alone(self):
+        self.run_orders("BUY b1 100 5", "BUY b2 99 5", "SELL s1 105 5", "CANCEL b1")
+        self.assertEqual(self.level("BUY", 99), [("b2", 5)])
+        self.assertEqual(self.level("SELL", 105), [("s1", 5)])
+
+    def test_cancel_all_orders(self):
+        self.run_orders("BUY b1 100 5", "BUY b2 99 5", "SELL s1 105 5",
+                        "CANCEL b1", "CANCEL b2", "CANCEL s1")
+        self.assertIsNone(self.best_bid())
+        self.assertIsNone(self.best_ask())
+
+    # ---- cancelled orders must never trade -----------------------------------
+    def test_cancelled_sell_is_not_matched(self):
+        self.run_orders("SELL s1 100 5", "CANCEL s1", "BUY b1 100 5")
+        self.assertEqual(self.trade_lines(), [])
+        self.assertEqual(self.level("BUY", 100), [("b1", 5)])  # buy rests instead
+        self.assertEqual(self.prices("SELL"), set())
+
+    def test_cancelled_buy_is_not_matched(self):
+        self.run_orders("BUY b1 100 5", "CANCEL b1", "SELL s1 100 5")
+        self.assertEqual(self.trade_lines(), [])
+        self.assertEqual(self.level("SELL", 100), [("s1", 5)])
+        self.assertEqual(self.prices("BUY"), set())
+
+    def test_matching_skips_cancelled_and_fills_next_in_queue(self):
+        self.run_orders("SELL s1 100 2", "SELL s2 100 3", "CANCEL s1", "BUY b1 100 3")
+        [line] = self.trade_lines()
+        self.assertIn("s2", line)
+        self.assertNotIn("s1", line)
+        self.assertEqual(self.prices("SELL"), set())
+        self.assertEqual(self.prices("BUY"), set())
+
+    def test_matching_skips_fully_cancelled_level(self):
+        self.run_orders("SELL s1 100 5", "SELL s2 101 5", "CANCEL s1", "BUY b1 101 3")
+        [line] = self.trade_lines()
+        self.assertEqual(line.split()[3], "101")
+        self.assertEqual(self.level("SELL", 101), [("s2", 2)])
+
+    def test_sell_sweep_skips_cancelled_buys(self):
+        self.run_orders("BUY b1 102 2", "BUY b2 101 3", "BUY b3 100 5",
+                        "CANCEL b2", "SELL s1 100 4")
+        self.assertEqual(self.trade_prices(), ["102", "100"])
+        self.assertEqual(self.level("BUY", 100), [("b3", 3)])
+
+    def test_cancelled_order_cleaned_up_once_reached(self):
+        self.run_orders("SELL s1 100 5", "CANCEL s1", "BUY b1 100 1")
+        self.assertNotIn(100, self.ob.book["SELL"]["deques"])  # tombstone removed
+        self.assertEqual(self.ob.book["SELL"]["heap"], [])
+        self.assertNotIn("s1", self.lookup())
+
+    # ---- partial fills ------------------------------------------------------------
+    def test_cancel_partially_filled_resting_order(self):
+        self.run_orders("SELL s1 100 5", "BUY b1 100 2", "CANCEL s1", "BUY b2 100 1")
+        self.assertEqual(self.prices("SELL"), set())
+        self.assertEqual(self.level("BUY", 100), [("b2", 1)])
+
+    def test_cancel_remainder_of_incoming_order(self):
+        self.run_orders("SELL s1 100 2", "BUY b1 100 5")  # b1 rests with 3
+        self.run_orders("CANCEL b1")
+        self.assertIsNone(self.best_bid())
+
+    # ---- cancels that should do nothing --------------------------------------
+    def test_cancel_unknown_id_is_noop(self):
+        self.run_orders("BUY b1 100 5", "CANCEL zzz")
+        self.assertEqual(self.level("BUY", 100), [("b1", 5)])
+
+    def test_cancel_on_empty_book_is_noop(self):
+        self.run_orders("CANCEL b1")
+        self.assertIsNone(self.best_bid())
+
+    def test_cancel_fully_filled_order_is_noop(self):
+        self.run_orders("SELL s1 100 5", "BUY b1 100 5", "CANCEL s1", "CANCEL b1")
+        self.assertNotIn("s1", self.lookup())
+        self.assertIsNone(self.best_bid())
+        self.assertIsNone(self.best_ask())
+
+    def test_cancel_twice(self):
+        self.run_orders("BUY b1 100 5", "BUY b2 100 3", "CANCEL b1", "CANCEL b1")
+        self.assertEqual(self.level("BUY", 100), [("b2", 3)])
+
+    def test_cancel_without_id_raises(self):
+        with self.assertRaises(IndexError):
+            self.run_orders("CANCEL")
+
+    # ---- the lookup table ----------------------------------------------------
+    def test_lookup_records_resting_orders(self):
+        self.run_orders("BUY b1 100 5", "SELL s1 105 2")
+        self.assertEqual(self.lookup(), {"b1": ["BUY", 100], "s1": ["SELL", 105]})
+
+    def test_fully_filled_incoming_order_never_enters_lookup(self):
+        self.run_orders("SELL s1 100 5", "BUY b1 100 2")
+        self.assertNotIn("b1", self.lookup())
+
+    def test_filled_resting_order_leaves_lookup(self):
+        self.run_orders("SELL s1 100 5", "BUY b1 100 5")
+        self.assertEqual(self.lookup(), {})
+
+    # ---- id reuse ------------------------------------------------------------
+    def test_reused_id_after_cancel_can_be_cancelled(self):
+        # CANCEL must drop the id from the lookup immediately; otherwise a new
+        # order reusing the id would point at the old cancelled one.
+        self.run_orders("BUY b1 100 5", "CANCEL b1", "BUY b1 101 5", "CANCEL b1")
+        self.assertIsNone(self.best_bid())
+
+
+class TestDuplicateOrders(OrderBookTestCase):
+    """An order is rejected if its id belongs to an order still resting in the
+    book. Once that order is filled or cancelled, the id may be used again."""
+
+    def assertRejected(self, ord_id):
+        self.assertIn(f"REJECT {ord_id} duplicate order id", self.out)
+
+    def assertNotRejected(self):
+        self.assertNotIn("REJECT", self.out)
+
+    # ---- rejected ------------------------------------------------------------
+    def test_duplicate_buy_rejected(self):
+        self.run_orders("BUY b1 100 5", "BUY b1 101 3")
+        self.assertRejected("b1")
+        self.assertEqual(self.level("BUY", 100), [("b1", 5)])
+        self.assertEqual(self.prices("BUY"), {100})  # nothing added at 101
+
+    def test_duplicate_sell_rejected(self):
+        self.run_orders("SELL s1 100 5", "SELL s1 100 3")
+        self.assertRejected("s1")
+        self.assertEqual(self.level("SELL", 100), [("s1", 5)])
+
+    def test_duplicate_on_opposite_side_rejected(self):
+        self.run_orders("BUY x1 100 5", "SELL x1 105 2")
+        self.assertRejected("x1")
+        self.assertIsNone(self.best_ask())
+
+    def test_rejected_duplicate_does_not_trade(self):
+        # SELL b1 would cross the resting BUY b1, but it must be rejected first
+        self.run_orders("BUY b1 100 5", "SELL b1 100 5")
+        self.assertRejected("b1")
+        self.assertEqual(self.trade_lines(), [])
+        self.assertEqual(self.level("BUY", 100), [("b1", 5)])
+
+    def test_partially_filled_resting_order_still_blocks_id(self):
+        self.run_orders("SELL s1 100 5", "BUY b1 100 2", "SELL s1 101 3")
+        self.assertRejected("s1")
+        self.assertEqual(self.level("SELL", 100), [("s1", 3)])
+        self.assertEqual(self.prices("SELL"), {100})
+
+    def test_remainder_of_incoming_order_blocks_id(self):
+        self.run_orders("SELL s1 100 2", "BUY b1 100 5", "BUY b1 99 1")  # b1 rests with 3
+        self.assertRejected("b1")
+        self.assertEqual(self.prices("BUY"), {100})
+
+    def test_batch_continues_after_rejection(self):
+        self.run_orders("BUY b1 100 5", "BUY b1 100 5", "BUY b2 100 1")
+        self.assertRejected("b1")
+        self.assertEqual(self.level("BUY", 100), [("b1", 5), ("b2", 1)])
+
+    def test_duplicate_across_calls_rejected(self):
+        self.run_orders("BUY b1 100 5")
+        self.run_orders("BUY b1 100 5")
+        self.assertRejected("b1")
+        self.assertEqual(self.level("BUY", 100), [("b1", 5)])
+
+    def test_rejected_order_does_not_change_lookup(self):
+        self.run_orders("BUY b1 100 5", "SELL b1 200 1")
+        self.assertEqual(self.lookup()["b1"], ["BUY", 100])
+
+    # ---- allowed: the id is no longer resting --------------------------------
+    def test_distinct_ids_not_rejected(self):
+        self.run_orders("BUY b1 100 5", "BUY b2 100 5", "SELL s1 105 5")
+        self.assertNotRejected()
+
+    def test_id_reusable_after_resting_order_filled(self):
+        self.run_orders("SELL s1 100 5", "BUY b1 100 5", "SELL s1 101 2")
+        self.assertNotRejected()
+        self.assertEqual(self.level("SELL", 101), [("s1", 2)])
+
+    def test_id_reusable_after_incoming_order_fully_filled(self):
+        # b1 traded immediately and never rested, so its id was never blocked
+        self.run_orders("SELL s1 100 5", "BUY b1 100 2", "BUY b1 99 1")
+        self.assertNotRejected()
+        self.assertEqual(self.level("BUY", 99), [("b1", 1)])
+
+    def test_id_reusable_after_cancel(self):
+        self.run_orders("BUY b1 100 5", "CANCEL b1", "BUY b1 101 3")
+        self.assertNotRejected()
+        self.assertEqual(self.level("BUY", 101), [("b1", 3)])
+
+    def test_reuse_at_same_price_as_cancelled_order(self):
+        # The cancelled b1 (qty 0) and the new b1 share one queue
+        self.run_orders("BUY b1 100 5", "CANCEL b1", "BUY b1 100 3")
+        self.assertNotRejected()
+        self.assertEqual(self.level("BUY", 100), [("b1", 3)])
+
+    def test_cancel_reused_id_cancels_new_order(self):
+        self.run_orders("BUY b1 100 5", "CANCEL b1", "BUY b1 100 3", "CANCEL b1")
+        self.assertIsNone(self.best_bid())
+        self.assertNotIn("b1", self.lookup())
+
+    def test_reused_id_matches_with_new_quantity(self):
+        self.run_orders("BUY b1 100 5", "CANCEL b1", "BUY b1 100 3", "SELL s1 100 3")
+        [line] = self.trade_lines()
+        self.assertIn("b1", line)
+        self.assertEqual(self.trades(), [("b1", "s1", 100, 3)])
+        self.assertIsNone(self.best_bid())
+        self.assertIsNone(self.best_ask())
+
+
+class TestMarketOrders(OrderBookTestCase):
+    """Market orders ("BUY id MKT qty" / "SELL id MKT qty") trade at any price
+    against the opposite side. Whatever can't be filled is cancelled with a
+    message: a market order never rests in the book."""
+
+    def assertNoInfinity(self):
+        for side in ("BUY", "SELL"):
+            for p in self.ob.book[side]["heap"]:
+                self.assertNotEqual(abs(p), float("inf"), f"infinite price in {side} heap")
+        self.assertNotIn("inf", self.out)
+
+    def assertUnfilled(self, ord_id, qty):
+        self.assertIn(f"  {ord_id} unfilled {qty} cancelled (market order)", self.out)
+
+    def assertNoUnfilledMessage(self):
+        self.assertNotIn("cancelled (market order)", self.out)
+
+    # ---- market buy ----------------------------------------------------------
+    def test_market_buy_exact_fill(self):
+        self.run_orders("SELL s1 100 5", "BUY m1 MKT 5")
+        self.assertEqual(self.trade_prices(), ["100"])
+        self.assertNoUnfilledMessage()
+        self.assertIsNone(self.best_ask())
+        self.assertIsNone(self.best_bid())
+
+    def test_market_buy_smaller_than_best_ask(self):
+        self.run_orders("SELL s1 100 5", "BUY m1 MKT 2")
+        self.assertNoUnfilledMessage()
+        self.assertEqual(self.level("SELL", 100), [("s1", 3)])
+        self.assertIsNone(self.best_bid())
+
+    def test_market_buy_sweeps_any_price(self):
+        self.run_orders("SELL s1 100 2", "SELL s2 150 3", "SELL s3 1000 5",
+                        "BUY m1 MKT 6")
+        self.assertNoUnfilledMessage()
+        self.assertEqual(self.trade_prices(), ["100", "150", "1000"])
+        self.assertEqual(self.level("SELL", 1000), [("s3", 4)])
+        self.assertEqual(self.prices("SELL"), {1000})
+
+    def test_market_buy_fifo_within_level(self):
+        self.run_orders("SELL s1 100 2", "SELL s2 100 3", "BUY m1 MKT 3")
+        self.assertEqual(self.level("SELL", 100), [("s2", 2)])
+
+    def test_market_buy_remainder_is_dropped(self):
+        self.run_orders("SELL s1 100 2", "BUY m1 MKT 5")
+        self.assertEqual(self.trade_prices(), ["100"])
+        self.assertUnfilled("m1", 3)
+        self.assertIsNone(self.best_ask())
+        self.assertIsNone(self.best_bid())       # the unfilled 3 does not rest
+        self.assertNotIn("m1", self.lookup())
+        self.assertNoInfinity()
+
+    def test_market_buy_into_empty_book(self):
+        self.run_orders("BUY m1 MKT 5")
+        self.assertEqual(self.trade_lines(), [])
+        self.assertUnfilled("m1", 5)
+        self.assertIsNone(self.best_bid())
+        self.assertNoInfinity()
+
+    def test_market_buy_with_only_bids_in_book(self):
+        self.run_orders("BUY b1 99 5", "BUY m1 MKT 3")
+        self.assertEqual(self.trade_lines(), [])
+        self.assertUnfilled("m1", 3)
+        self.assertEqual(self.level("BUY", 99), [("b1", 5)])
+
+    def test_market_buy_skips_cancelled_asks(self):
+        self.run_orders("SELL s1 100 5", "SELL s2 101 5", "CANCEL s1", "BUY m1 MKT 2")
+        self.assertEqual(self.trade_prices(), ["101"])
+        self.assertEqual(self.level("SELL", 101), [("s2", 3)])
+
+    # ---- market sell ---------------------------------------------------------
+    def test_market_sell_exact_fill(self):
+        self.run_orders("BUY b1 100 5", "SELL m1 MKT 5")
+        self.assertEqual(self.trade_prices(), ["100"])
+        self.assertNoUnfilledMessage()
+        self.assertIsNone(self.best_bid())
+        self.assertIsNone(self.best_ask())
+
+    def test_market_sell_smaller_than_best_bid(self):
+        self.run_orders("BUY b1 100 5", "SELL m1 MKT 2")
+        self.assertNoUnfilledMessage()
+        self.assertEqual(self.level("BUY", 100), [("b1", 3)])
+        self.assertIsNone(self.best_ask())
+
+    def test_market_sell_sweeps_highest_first_at_any_price(self):
+        self.run_orders("BUY b1 100 2", "BUY b2 50 3", "BUY b3 1 5", "SELL m1 MKT 6")
+        self.assertNoUnfilledMessage()
+        self.assertEqual(self.trade_prices(), ["100", "50", "1"])
+        self.assertEqual(self.level("BUY", 1), [("b3", 4)])
+
+    def test_market_sell_fifo_within_level(self):
+        self.run_orders("BUY b1 100 2", "BUY b2 100 3", "SELL m1 MKT 3")
+        self.assertEqual(self.level("BUY", 100), [("b2", 2)])
+
+    def test_market_sell_remainder_is_dropped(self):
+        self.run_orders("BUY b1 100 2", "SELL m1 MKT 5")
+        self.assertUnfilled("m1", 3)
+        self.assertIsNone(self.best_bid())
+        self.assertIsNone(self.best_ask())
+        self.assertNotIn("m1", self.lookup())
+        self.assertNoInfinity()
+
+    def test_market_sell_into_empty_book(self):
+        self.run_orders("SELL m1 MKT 5")
+        self.assertEqual(self.trade_lines(), [])
+        self.assertUnfilled("m1", 5)
+        self.assertIsNone(self.best_ask())
+        self.assertNoInfinity()
+
+    def test_market_sell_skips_cancelled_bids(self):
+        self.run_orders("BUY b1 101 5", "BUY b2 100 5", "CANCEL b1", "SELL m1 MKT 2")
+        self.assertEqual(self.trade_prices(), ["100"])
+        self.assertEqual(self.level("BUY", 100), [("b2", 3)])
+
+    # ---- ids and interaction with limit orders -------------------------------
+    def test_market_order_id_never_blocks_reuse(self):
+        self.run_orders("SELL s1 100 1", "BUY m1 MKT 1", "BUY m1 99 5")
+        self.assertEqual(self.level("BUY", 99), [("m1", 5)])
+
+    def test_market_order_with_resting_id_is_rejected(self):
+        self.run_orders("BUY b1 99 5", "SELL s1 100 5", "BUY b1 MKT 5")
+        self.assertIn("REJECT b1 duplicate order id", self.out)
+        self.assertEqual(self.trade_lines(), [])
+        self.assertEqual(self.level("SELL", 100), [("s1", 5)])
+
+    def test_limit_order_after_market_order_in_same_batch(self):
+        self.run_orders("SELL s1 100 2", "BUY m1 MKT 5", "SELL s2 101 4", "BUY b1 101 1")
+        self.assertEqual(self.trade_prices(), ["100", "101"])
+        self.assertEqual(self.level("SELL", 101), [("s2", 3)])
+
+    def test_print_after_market_orders(self):
+        self.run_orders("SELL s1 100 2", "SELL s2 101 3", "BUY m1 MKT 4", "PRINT")
+        self.assertEqual(self.out.splitlines()[-3:], ["ASKS", "  101 x 1", "BIDS"])
+
+    def test_unfilled_message_after_sweeping_whole_book(self):
+        self.run_orders("SELL s1 100 2", "SELL s2 101 3", "BUY m1 MKT 10")
+        self.assertEqual(self.trade_prices(), ["100", "101"])
+        self.assertUnfilled("m1", 5)
+        self.assertIsNone(self.best_ask())
+
+    def test_rejected_duplicate_market_order_has_no_unfilled_message(self):
+        self.run_orders("BUY b1 99 5", "BUY b1 MKT 5")
+        self.assertNoUnfilledMessage()
+
+    # ---- format: MKT sits in the price slot ----------------------------------
+    def test_mkt_as_id_is_a_limit_order(self):
+        # Old format ambiguity: "BUY MKT 100 5" is now a limit order with id MKT
+        self.run_orders("BUY MKT 100 5")
+        self.assertEqual(self.level("BUY", 100), [("MKT", 5)])
+        self.assertEqual(self.lookup(), {"MKT": ["BUY", 100]})
+
+    def test_mkt_as_id_can_be_cancelled(self):
+        self.run_orders("SELL MKT 100 5", "CANCEL MKT")
+        self.assertIsNone(self.best_ask())
+
+    def test_mkt_as_id_in_market_order(self):
+        self.run_orders("SELL s1 100 5", "BUY MKT MKT 2")
+        self.assertEqual(self.trade_prices(), ["100"])
+        self.assertEqual(self.level("SELL", 100), [("s1", 3)])
+
+    def test_mkt_keyword_is_case_sensitive(self):
+        with self.assertRaises(ValueError):
+            self.run_orders("BUY m1 mkt 5")
+
+    # ---- malformed -----------------------------------------------------------
+    def test_market_order_missing_qty_raises(self):
+        with self.assertRaises(IndexError):
+            self.run_orders("BUY m1 MKT")
+
+    def test_market_order_non_numeric_qty_raises(self):
+        with self.assertRaises(ValueError):
+            self.run_orders("SELL m1 MKT abc")
+
+
+class TestTradeOutput(OrderBookTestCase):
+    """The exact lines printed for each trade:
+        TRADE <resting id> <incoming id> <price> <qty>
+          <resting id> fully filled, removed from book   (only if it is)
+          <incoming id> fully filled | has <n> remaining
+    """
+
+    def lines(self):
+        return self.out.splitlines()
+
+    # ---- incoming BUY ----------------------------------------------------------
+    def test_buy_exact_fill(self):
+        self.run_orders("SELL s1 100 5", "BUY b1 100 5")
+        self.assertEqual(self.lines(), [
+            "ORDER s1 SELL LIMIT 100 x 5",
+            "ORDER b1 BUY LIMIT 100 x 5",
+            "TRADE s1 b1 100 5",
+            "  s1 fully filled, removed from book",
+            "  b1 fully filled",
+        ])
+
+    def test_buy_smaller_than_resting(self):
+        self.run_orders("SELL s1 100 5", "BUY b1 100 2")
+        self.assertEqual(self.lines(), [
+            "ORDER s1 SELL LIMIT 100 x 5",
+            "ORDER b1 BUY LIMIT 100 x 2",
+            "TRADE s1 b1 100 2",
+            "  b1 fully filled",
+        ])
+
+    def test_buy_larger_than_resting(self):
+        self.run_orders("SELL s1 100 2", "BUY b1 100 5")
+        self.assertEqual(self.lines(), [
+            "ORDER s1 SELL LIMIT 100 x 2",
+            "ORDER b1 BUY LIMIT 100 x 5",
+            "TRADE s1 b1 100 2",
+            "  s1 fully filled, removed from book",
+            "  b1 has 3 remaining",
+        ])
+
+    def test_buy_sweep_prints_each_trade_in_order(self):
+        self.run_orders("SELL s1 100 2", "SELL s2 101 3", "SELL s3 102 5", "BUY b1 103 6")
+        self.assertEqual(self.lines(), [
+            "ORDER s1 SELL LIMIT 100 x 2",
+            "ORDER s2 SELL LIMIT 101 x 3",
+            "ORDER s3 SELL LIMIT 102 x 5",
+            "ORDER b1 BUY LIMIT 103 x 6",
+            "TRADE s1 b1 100 2",
+            "  s1 fully filled, removed from book",
+            "  b1 has 4 remaining",
+            "TRADE s2 b1 101 3",
+            "  s2 fully filled, removed from book",
+            "  b1 has 1 remaining",
+            "TRADE s3 b1 102 1",
+            "  b1 fully filled",
+        ])
+
+    def test_buy_trades_at_resting_price_not_limit(self):
+        self.run_orders("SELL s1 100 5", "BUY b1 105 5")
+        self.assertEqual(self.trades(), [("s1", "b1", 100, 5)])
+
+    # ---- incoming SELL ---------------------------------------------------------
+    def test_sell_exact_fill(self):
+        self.run_orders("BUY b1 100 5", "SELL s1 100 5")
+        self.assertEqual(self.lines(), [
+            "ORDER b1 BUY LIMIT 100 x 5",
+            "ORDER s1 SELL LIMIT 100 x 5",
+            "TRADE b1 s1 100 5",
+            "  b1 fully filled, removed from book",
+            "  s1 fully filled",
+        ])
+
+    def test_sell_smaller_than_resting(self):
+        self.run_orders("BUY b1 100 5", "SELL s1 100 2")
+        self.assertEqual(self.lines(), [
+            "ORDER b1 BUY LIMIT 100 x 5",
+            "ORDER s1 SELL LIMIT 100 x 2",
+            "TRADE b1 s1 100 2",
+            "  s1 fully filled",
+        ])
+
+    def test_sell_larger_than_resting(self):
+        self.run_orders("BUY b1 100 2", "SELL s1 100 5")
+        self.assertEqual(self.lines(), [
+            "ORDER b1 BUY LIMIT 100 x 2",
+            "ORDER s1 SELL LIMIT 100 x 5",
+            "TRADE b1 s1 100 2",
+            "  b1 fully filled, removed from book",
+            "  s1 has 3 remaining",
+        ])
+
+    def test_sell_sweep_prints_each_trade_in_order(self):
+        self.run_orders("BUY b1 102 2", "BUY b2 101 3", "SELL s1 100 4")
+        self.assertEqual(self.trades(), [("b1", "s1", 102, 2), ("b2", "s1", 101, 2)])
+        self.assertEqual(self.lines()[-1], "  s1 fully filled")
+
+    def test_sell_trades_at_resting_price_not_limit(self):
+        self.run_orders("BUY b1 105 5", "SELL s1 100 5")
+        self.assertEqual(self.trades(), [("b1", "s1", 105, 5)])
+
+    # ---- no trade, nothing printed ---------------------------------------------
+    def test_resting_orders_print_only_headers(self):
+        self.run_orders("BUY b1 99 5", "SELL s1 101 5")
+        self.assertEqual(self.lines(), [
+            "ORDER b1 BUY LIMIT 99 x 5",
+            "ORDER s1 SELL LIMIT 101 x 5",
+        ])
+
+    def test_cancelled_order_prints_no_trade(self):
+        self.run_orders("SELL s1 100 5", "CANCEL s1", "SELL s2 100 3", "BUY b1 100 3")
+        self.assertEqual(self.trades(), [("s2", "b1", 100, 3)])
+
+    # ---- ORDER header ------------------------------------------------------------
+    def test_header_printed_before_reject(self):
+        self.run_orders("BUY b1 99 5", "SELL b1 98 1")
+        self.assertEqual(self.lines(), [
+            "ORDER b1 BUY LIMIT 99 x 5",
+            "ORDER b1 SELL LIMIT 98 x 1",
+            "REJECT b1 duplicate order id",
+        ])
+
+    def test_header_for_market_order_into_empty_book(self):
+        self.run_orders("SELL m1 MKT 4")
+        self.assertEqual(self.lines(), [
+            "ORDER m1 SELL MARKET x 4",
+            "  m1 unfilled 4 cancelled (market order)",
+        ])
+
+    def test_no_header_for_cancel_print_or_unknown(self):
+        self.run_orders("BUY b1 99 5", "CANCEL b1", "PRINT", "HOLD x 1 1")
+        self.assertEqual(sum(l.startswith("ORDER ") for l in self.lines()), 1)
+
+    # ---- market orders ---------------------------------------------------------
+    def test_market_order_output(self):
+        self.run_orders("SELL s1 100 2", "BUY m1 MKT 5")
+        self.assertEqual(self.lines(), [
+            "ORDER s1 SELL LIMIT 100 x 2",
+            "ORDER m1 BUY MARKET x 5",
+            "TRADE s1 m1 100 2",
+            "  s1 fully filled, removed from book",
+            "  m1 has 3 remaining",
+            "  m1 unfilled 3 cancelled (market order)",
+        ])
+
+    def test_market_order_full_fill_output(self):
+        self.run_orders("BUY b1 100 5", "SELL m1 MKT 5")
+        self.assertEqual(self.lines(), [
+            "ORDER b1 BUY LIMIT 100 x 5",
+            "ORDER m1 SELL MARKET x 5",
+            "TRADE b1 m1 100 5",
+            "  b1 fully filled, removed from book",
+            "  m1 fully filled",
+        ])
 
 
 if __name__ == "__main__":
