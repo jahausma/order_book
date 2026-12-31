@@ -2,13 +2,15 @@ from collections import deque
 import heapq
 from dataclasses import dataclass
 
+EXPECTED_PARTS = {"GFD": 5, "IOC": 5, "MKT": 4}
+
 @dataclass
 class Order:
     side: str
     order_id: str
     price: int | None   # None = market order
     qty: int
-
+    order_type: str
 
 class OrderBook:
 
@@ -28,18 +30,37 @@ class OrderBook:
         }
 
     def _parse_order(self, parts):
-        """Parse "SIDE id price qty". A price of MKT makes it a market order.
-        Returns Order object"""
-        side, ord_id, price_tok, qty = parts[0], parts[1], parts[2], int(parts[3])
-        if price_tok == "MKT":
-            return Order(side=side, order_id=ord_id, price=None, qty=qty)
-        return Order(side=side, order_id=ord_id, price=int(price_tok), qty=qty)
+        """Parse an order string. Returns an Order, or None if it's malformed."""
+        # 1. type must be known
+        if len(parts) < 2 or parts[1] not in EXPECTED_PARTS:
+            return None
+        side, order_type = parts[0], parts[1]
 
+        # 2. right number of fields for that type
+        if len(parts) != EXPECTED_PARTS[order_type]:
+            return None
+
+        ord_id = parts[2]
+
+        # 3. numbers must be numbers, and positive
+        try:
+            qty = int(parts[-1])                               # qty is always the last field
+            price = None if order_type == "MKT" else int(parts[3])
+        except ValueError:
+            return None
+        if qty <= 0 or (price is not None and price <= 0):
+            return None
+
+        # 4. build the order (one return covers all three types)
+        return Order(side=side, order_id=ord_id, price=price, qty=qty, order_type=order_type)
+    
     def _announce(self, order):
         """Print a header line saying what kind of order is being processed."""
-        if order.price is None:
+        if order.order_type == 'MKT':
             print(f"ORDER {order.order_id} {order.side} MARKET x {order.qty}")
-        else:
+        elif order.order_type == 'IOC':
+            print(f"ORDER {order.order_id} {order.side} IOC {order.price} x {order.qty}")
+        elif order.order_type == 'GFD':
             print(f"ORDER {order.order_id} {order.side} LIMIT {order.price} x {order.qty}")
 
     def _best_price(self, side:str):
@@ -111,7 +132,7 @@ class OrderBook:
 
     def _rest(self, order):
 
-        if order.qty == 0: return
+        if order.qty <= 0: return
 
         book = self.book[order.side]
         if order.price not in book['deques']: # check to see if price is in heap using book O(1) look up
@@ -129,11 +150,14 @@ class OrderBook:
 
         self._match(order)
 
-        if order.price is not None:
+        if order.order_type == 'GFD':
             self._rest(order)
         else:
             if order.qty > 0:
-                print(f"  {order.order_id} unfilled {order.qty} cancelled (market order)")
+                if order.order_type == "MKT":
+                    print(f"  {order.order_id} unfilled {order.qty} cancelled (market order)")
+                elif order.order_type == 'IOC':
+                    print(f"  {order.order_id} unfilled {order.qty} cancelled (IOC)")
 
     def _cancel(self, ord_id:str):
 
@@ -163,19 +187,29 @@ class OrderBook:
         self._print_side("BUY")
 
     def processOrders(self, orders:list[str]):
-        # orders come in as list: ["BUY b1 100 5"] or ["BUY m1 MKT 5"]
-        # first element: bid/ask, second: id, third: price (or MKT), fourth: volume
+
         for order in orders:
             parts = order.split()
+            if not parts:          # skip empty / whitespace-only lines
+                continue
             cmd = parts[0]
 
             if cmd in ('BUY','SELL'):
 
                 od = self._parse_order(parts)
+
+                if not od:
+                    print(f"Unable to process order: {parts}")
+                    continue
+
                 self._announce(od)
                 self._add_order(od)
 
             elif cmd == 'CANCEL':
+
+                if len(parts) != 2:    # CANCEL takes exactly one id
+                    print(f"Unable to process order: {parts}")
+                    continue
 
                 ord_id = parts[1]
                 self._cancel(ord_id)
